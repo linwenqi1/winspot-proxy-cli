@@ -38,13 +38,23 @@ const (
 
 	// Generous half-close grace window so long-running HTTP/1.1 downloads after
 	// client FIN are not prematurely aborted.
-	halfCloseGrace = 60 * time.Second
+	halfCloseGrace   = 60 * time.Second
+	staleSniffTimout = 800 * time.Millisecond
+	closeWaitTimeout = 2 * time.Second
 )
+
+// DomainResolver maps Fake-IP addresses back to their original domain names
+// so the TCP forwarder can issue SOCKS5h (ATYP=0x03) domain CONNECT requests.
+type DomainResolver interface {
+	LookupDomain(ip netip.Addr) (string, bool)
+	IsFakeIP(ip netip.Addr) bool
+}
 
 // TCPStats holds atomic counters updated by the netstack TCP forwarder.
 type TCPStats struct {
 	ActiveConns   atomic.Int64
 	TotalConns    atomic.Int64
+	DomainConns   atomic.Int64
 	FailedConns   atomic.Int64
 	UplinkBytes   atomic.Int64
 	DownlinkBytes atomic.Int64
@@ -66,6 +76,7 @@ type StackDiagnostics struct {
 type Options struct {
 	SocksAddr string
 	MTU       uint32
+	Resolver  DomainResolver
 	Debug     bool
 	Logger    *slog.Logger
 	Stats     *TCPStats
@@ -73,12 +84,13 @@ type Options struct {
 
 // Stack wraps a gVisor user-space TCP/IP stack backed by a channel.Endpoint.
 type Stack struct {
-	stk    *stack.Stack
-	ep     *channel.Endpoint
-	socks  *socks5.Client
-	logger *slog.Logger
-	debug  bool
-	stats  *TCPStats
+	stk      *stack.Stack
+	ep       *channel.Endpoint
+	socks    *socks5.Client
+	resolver DomainResolver
+	logger   *slog.Logger
+	debug    bool
+	stats    *TCPStats
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -87,6 +99,7 @@ type Stack struct {
 
 	connMu      sync.Mutex
 	activeConns map[io.Closer]struct{}
+	activeEPs   map[tcpip.Endpoint]struct{}
 }
 
 // New initializes a gVisor IPv4/TCP netstack with PromiscuousMode, Spoofing,
@@ -195,12 +208,14 @@ func New(opts Options) (*Stack, error) {
 		stk:         stk,
 		ep:          ep,
 		socks:       socks5.NewClient(opts.SocksAddr),
+		resolver:    opts.Resolver,
 		logger:      logger,
 		debug:       opts.Debug,
 		stats:       stats,
 		ctx:         ctx,
 		cancel:      cancel,
 		activeConns: make(map[io.Closer]struct{}),
+		activeEPs:   make(map[tcpip.Endpoint]struct{}),
 	}
 
 	fwd := tcp.NewForwarder(stk, 0, maxInFlightTCP, ns.handleTCPForward)
@@ -243,8 +258,23 @@ func (s *Stack) ReadOutbound(ctx context.Context) *stack.PacketBuffer {
 	return s.ep.ReadContext(ctx)
 }
 
+// AbortActive sends TCP RST to all currently active client endpoints so mobile devices
+// tear down Fake-IP sockets immediately instead of keeping zombie connections open after Ctrl+C.
+func (s *Stack) AbortActive() {
+	s.connMu.Lock()
+	eps := make([]tcpip.Endpoint, 0, len(s.activeEPs))
+	for ep := range s.activeEPs {
+		eps = append(eps, ep)
+	}
+	s.connMu.Unlock()
+
+	for _, ep := range eps {
+		ep.Abort()
+	}
+}
+
 // Close shuts down the gVisor stack, aborts in-flight dials, closes active connections,
-// and unblocks ReadOutbound. Safe to call multiple times.
+// and unblocks ReadOutbound. Safe to call multiple times and bounded in duration.
 func (s *Stack) Close() {
 	s.closeOnce.Do(func() {
 		s.cancel()
@@ -262,7 +292,16 @@ func (s *Stack) Close() {
 
 		s.ep.Close()
 		s.stk.Close()
-		s.wg.Wait()
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeWaitTimeout):
+		}
 	})
 }
 
@@ -315,14 +354,71 @@ func (s *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 	configureEndpointKeepalive(ep)
 	clientConn := gonet.NewTCPConn(&wq, ep)
 	s.trackConn(clientConn)
+	s.trackEP(ep)
 
-	upstream, err := s.socks.DialIP(s.ctx, dstIP, dstPort)
+	var (
+		upstream   net.Conn
+		err        error
+		usedDom    bool
+		peekedData []byte
+		target     = fmt.Sprintf("%s:%d", dstIP, dstPort)
+	)
+
+	if s.resolver != nil {
+		if domain, ok := s.resolver.LookupDomain(dstIP); ok {
+			usedDom = true
+			target = fmt.Sprintf("%s:%d (fakeip=%s)", domain, dstPort, dstIP)
+			upstream, err = s.socks.DialDomain(s.ctx, domain, dstPort)
+		} else if s.resolver.IsFakeIP(dstIP) {
+			// Stale Fake-IP from client DNS cache (e.g. after cache deletion or restart):
+			// try peeking TLS SNI / HTTP Host first to recover seamlessly via socks5h.
+			_ = clientConn.SetReadDeadline(time.Now().Add(staleSniffTimout))
+			peekBuf := make([]byte, 4096)
+			n, rErr := clientConn.Read(peekBuf)
+			_ = clientConn.SetReadDeadline(time.Time{})
+
+			if n > 0 {
+				if sniffed, ok := SniffDomain(peekBuf[:n]); ok {
+					usedDom = true
+					peekedData = peekBuf[:n]
+					target = fmt.Sprintf("%s:%d (sniff-recovered fakeip=%s)", sniffed, dstPort, dstIP)
+					if s.debug {
+						s.logger.Debug("过期 Fake-IP 通过 SNI/Host 嗅探自动恢复",
+							"dst", target,
+						)
+					}
+					upstream, err = s.socks.DialDomain(s.ctx, sniffed, dstPort)
+				}
+			}
+
+			if !usedDom {
+				s.untrackEP(ep)
+				s.untrackConn(clientConn)
+				s.stats.FailedConns.Add(1)
+				if s.debug {
+					s.logger.Debug("收到未知/过期 Fake-IP 连接且无法嗅探域名，发送 RST 促使重新解析 DNS",
+						"dst", target,
+						"read_err", rErr,
+					)
+				}
+				ep.Abort()
+				_ = clientConn.Close()
+				return
+			}
+		} else {
+			upstream, err = s.socks.DialIP(s.ctx, dstIP, dstPort)
+		}
+	} else {
+		upstream, err = s.socks.DialIP(s.ctx, dstIP, dstPort)
+	}
+
 	if err != nil {
+		s.untrackEP(ep)
 		s.untrackConn(clientConn)
 		s.stats.FailedConns.Add(1)
 		if s.debug {
 			s.logger.Debug("SOCKS5 拨号失败，发送 RST 终止连接",
-				"dst", fmt.Sprintf("%s:%d", dstIP, dstPort),
+				"dst", target,
 				"err", err,
 			)
 		}
@@ -332,11 +428,22 @@ func (s *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 		return
 	}
 
+	if usedDom {
+		s.stats.DomainConns.Add(1)
+		if s.debug {
+			s.logger.Debug("SOCKS5h 域名连接建立",
+				"src", fmt.Sprintf("%s:%d", srcIP.Unmap(), srcPort),
+				"dst", target,
+			)
+		}
+	}
+
 	s.stats.TotalConns.Add(1)
 	s.stats.ActiveConns.Add(1)
 	s.trackConn(upstream)
 
 	defer func() {
+		s.untrackEP(ep)
 		s.untrackConn(clientConn)
 		s.untrackConn(upstream)
 		_ = clientConn.Close()
@@ -345,10 +452,21 @@ func (s *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 		if s.debug {
 			s.logger.Debug("TCP 连接关闭",
 				"src", fmt.Sprintf("%s:%d", srcIP.Unmap(), srcPort),
-				"dst", fmt.Sprintf("%s:%d", dstIP, dstPort),
+				"dst", target,
 			)
 		}
 	}()
+
+	if len(peekedData) > 0 {
+		nw, wErr := upstream.Write(peekedData)
+		if nw > 0 {
+			s.stats.UplinkBytes.Add(int64(nw))
+		}
+		if wErr != nil {
+			ep.Abort()
+			return
+		}
+	}
 
 	relayBidirectional(clientConn, upstream, &s.stats.UplinkBytes, &s.stats.DownlinkBytes)
 }
@@ -371,6 +489,18 @@ func (s *Stack) trackConn(c io.Closer) {
 func (s *Stack) untrackConn(c io.Closer) {
 	s.connMu.Lock()
 	delete(s.activeConns, c)
+	s.connMu.Unlock()
+}
+
+func (s *Stack) trackEP(ep tcpip.Endpoint) {
+	s.connMu.Lock()
+	s.activeEPs[ep] = struct{}{}
+	s.connMu.Unlock()
+}
+
+func (s *Stack) untrackEP(ep tcpip.Endpoint) {
+	s.connMu.Lock()
+	delete(s.activeEPs, ep)
 	s.connMu.Unlock()
 }
 

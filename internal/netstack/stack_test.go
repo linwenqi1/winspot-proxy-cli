@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -278,5 +279,284 @@ func TestNetstackSendsRSTWhenSocks5Fails(t *testing.T) {
 
 	if stats.FailedConns.Load() == 0 {
 		t.Fatalf("expected FailedConns >= 1, got 0")
+	}
+}
+
+type stubResolver struct {
+	prefix  netip.Prefix
+	domains map[netip.Addr]string
+}
+
+func (r *stubResolver) LookupDomain(ip netip.Addr) (string, bool) {
+	d, ok := r.domains[ip.Unmap()]
+	return d, ok
+}
+
+func (r *stubResolver) IsFakeIP(ip netip.Addr) bool {
+	return r.prefix.Contains(ip.Unmap())
+}
+
+func TestNetstackFakeIPDomainForwarding(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5h: %v", err)
+	}
+	defer ln.Close()
+
+	gotDomain := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var g [3]byte
+		if _, err := io.ReadFull(conn, g[:]); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{0x05, 0x00})
+
+		var hdr [5]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		if hdr[3] != 0x03 {
+			_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		rest := make([]byte, int(hdr[4])+2)
+		if _, err := io.ReadFull(conn, rest); err != nil {
+			return
+		}
+		gotDomain <- string(rest[:int(hdr[4])])
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb})
+
+		buf := make([]byte, 1024)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write(append([]byte("SOCKS5H:"), buf[:n]...))
+	}()
+
+	fakeIP := netip.MustParseAddr("198.19.0.10")
+	resolver := &stubResolver{
+		prefix:  netip.MustParsePrefix("198.19.0.0/16"),
+		domains: map[netip.Addr]string{fakeIP: "www.google.com"},
+	}
+
+	stats := &TCPStats{}
+	proxyStack, err := New(Options{
+		SocksAddr: ln.Addr().String(),
+		MTU:       DefaultMTU,
+		Resolver:  resolver,
+		Stats:     stats,
+	})
+	if err != nil {
+		t.Fatalf("netstack.New() error: %v", err)
+	}
+	defer proxyStack.Close()
+
+	clientIP := tcpip.AddrFrom4([4]byte{10, 25, 182, 18})
+	clientStk, clientEP := newTestClientStack(t, clientIP)
+	defer func() {
+		clientEP.Close()
+		clientStk.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		for {
+			pkt := clientEP.ReadContext(ctx)
+			if pkt == nil {
+				return
+			}
+			v := pkt.ToView()
+			proxyStack.InjectIPv4(v.AsSlice())
+			v.Release()
+			pkt.DecRef()
+		}
+	}()
+	go func() {
+		for {
+			pkt := proxyStack.ReadOutbound(ctx)
+			if pkt == nil {
+				return
+			}
+			v := pkt.ToView()
+			in := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(v.AsSlice()),
+			})
+			clientEP.InjectInbound(header.IPv4ProtocolNumber, in)
+			in.DecRef()
+			v.Release()
+			pkt.DecRef()
+		}
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+
+	conn, err := gonet.DialContextTCP(dialCtx, clientStk, tcpip.FullAddress{
+		NIC:  1,
+		Addr: tcpip.AddrFrom4(fakeIP.As4()),
+		Port: 443,
+	}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialContextTCP(fakeIP) error: %v", err)
+	}
+	defer conn.Close()
+
+	payload := []byte("hello google")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write error: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll error: %v", err)
+	}
+	if !bytes.Equal(resp, append([]byte("SOCKS5H:"), payload...)) {
+		t.Fatalf("response = %q, want SOCKS5H:hello google", resp)
+	}
+	if d := <-gotDomain; d != "www.google.com" {
+		t.Fatalf("SOCKS5h received domain = %q, want www.google.com", d)
+	}
+	if stats.DomainConns.Load() != 1 {
+		t.Fatalf("DomainConns = %d, want 1", stats.DomainConns.Load())
+	}
+}
+
+func TestNetstackStaleFakeIPSniffRecovery(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5h: %v", err)
+	}
+	defer ln.Close()
+
+	gotDomain := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var g [3]byte
+		if _, err := io.ReadFull(conn, g[:]); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{0x05, 0x00})
+
+		var hdr [5]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		if hdr[3] != 0x03 {
+			_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		rest := make([]byte, int(hdr[4])+2)
+		if _, err := io.ReadFull(conn, rest); err != nil {
+			return
+		}
+		gotDomain <- string(rest[:int(hdr[4])])
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb})
+
+		// Verify the peeked ClientHello bytes were replayed intact to upstream.
+		buf := make([]byte, 4096)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write(append([]byte("RECOVERED:"), buf[:n]...))
+	}()
+
+	// Empty map -> 198.19.0.37 is in Fake-IP CIDR but unknown (stale from previous run).
+	resolver := &stubResolver{
+		prefix:  netip.MustParsePrefix("198.19.0.0/16"),
+		domains: map[netip.Addr]string{},
+	}
+
+	stats := &TCPStats{}
+	proxyStack, err := New(Options{
+		SocksAddr: ln.Addr().String(),
+		MTU:       DefaultMTU,
+		Resolver:  resolver,
+		Stats:     stats,
+	})
+	if err != nil {
+		t.Fatalf("netstack.New() error: %v", err)
+	}
+	defer proxyStack.Close()
+
+	clientIP := tcpip.AddrFrom4([4]byte{10, 25, 182, 18})
+	clientStk, clientEP := newTestClientStack(t, clientIP)
+	defer func() {
+		clientEP.Close()
+		clientStk.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		for {
+			pkt := clientEP.ReadContext(ctx)
+			if pkt == nil {
+				return
+			}
+			v := pkt.ToView()
+			proxyStack.InjectIPv4(v.AsSlice())
+			v.Release()
+			pkt.DecRef()
+		}
+	}()
+	go func() {
+		for {
+			pkt := proxyStack.ReadOutbound(ctx)
+			if pkt == nil {
+				return
+			}
+			v := pkt.ToView()
+			in := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(v.AsSlice()),
+			})
+			clientEP.InjectInbound(header.IPv4ProtocolNumber, in)
+			in.DecRef()
+			v.Release()
+			pkt.DecRef()
+		}
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+
+	conn, err := gonet.DialContextTCP(dialCtx, clientStk, tcpip.FullAddress{
+		NIC:  1,
+		Addr: tcpip.AddrFrom4([4]byte{198, 19, 0, 37}),
+		Port: 443,
+	}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("gonet.DialContextTCP(stale fakeIP) error: %v", err)
+	}
+	defer conn.Close()
+
+	clientHello := buildTestClientHello("www.youtube.com")
+	if _, err := conn.Write(clientHello); err != nil {
+		t.Fatalf("Write(clientHello) error: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll error: %v", err)
+	}
+	if !bytes.Equal(resp, append([]byte("RECOVERED:"), clientHello...)) {
+		t.Fatalf("response mismatch: got %d bytes, want %d bytes", len(resp), len("RECOVERED:")+len(clientHello))
+	}
+	if d := <-gotDomain; d != "www.youtube.com" {
+		t.Fatalf("SNI recovered domain = %q, want www.youtube.com", d)
+	}
+	if stats.DomainConns.Load() != 1 {
+		t.Fatalf("DomainConns = %d, want 1", stats.DomainConns.Load())
 	}
 }

@@ -27,16 +27,32 @@ func TestValidateAndForwardFilter(t *testing.T) {
 		t.Fatalf("ClientEndIP = %s, want %s", got, want)
 	}
 
+	// Default DNSMode is fakeip -> includes UDP 53 in Handle A filter.
 	filter, err := cfg.ForwardFilter()
 	if err != nil {
 		t.Fatalf("ForwardFilter() unexpected error: %v", err)
 	}
-	wantFilter := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and udp.DstPort == 443)))"
+	wantFilter := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and (udp.DstPort == 443 or udp.DstPort == 53))))"
 	if filter != wantFilter {
 		t.Fatalf("ForwardFilter() =\n  %s\nwant:\n  %s", filter, wantFilter)
 	}
 	if strings.Contains(filter, "not (") || strings.Contains(filter, "not(") {
 		t.Fatalf("ForwardFilter() must not contain compound negation: %s", filter)
+	}
+
+	// DNSMode off -> Phase 1 filter without UDP 53.
+	cfgOff := cfg
+	cfgOff.DNSMode = DNSModeOff
+	if err := cfgOff.Validate(); err != nil {
+		t.Fatalf("Validate(off) unexpected error: %v", err)
+	}
+	filterOff, err := cfgOff.ForwardFilter()
+	if err != nil {
+		t.Fatalf("ForwardFilter(off) unexpected error: %v", err)
+	}
+	wantFilterOff := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and udp.DstPort == 443)))"
+	if filterOff != wantFilterOff {
+		t.Fatalf("ForwardFilter(off) =\n  %s\nwant:\n  %s", filterOff, wantFilterOff)
 	}
 
 	dnsFilter, err := cfg.GatewayDNSFilter()
@@ -99,6 +115,22 @@ func TestValidateErrors(t *testing.T) {
 		{
 			name:   "invalid udp mode",
 			mutate: func(c *Config) { c.UDPMode = "invalid" },
+		},
+		{
+			name:   "invalid dns mode",
+			mutate: func(c *Config) { c.DNSMode = "badmode" },
+		},
+		{
+			name:   "fakeip overlaps hotspot",
+			mutate: func(c *Config) { c.FakeIPCIDR = "192.168.137.0/24" },
+		},
+		{
+			name:   "fakeip multicast",
+			mutate: func(c *Config) { c.FakeIPCIDR = "224.0.0.0/16" },
+		},
+		{
+			name:   "invalid fallback dns",
+			mutate: func(c *Config) { c.FallbackDNS = "1.1.1.1" },
 		},
 		{
 			name:   "zero stats interval",

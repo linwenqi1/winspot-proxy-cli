@@ -7,23 +7,32 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"hotspot-proxy/internal/config"
+	"hotspot-proxy/internal/dns"
 	"hotspot-proxy/internal/netstack"
 	"hotspot-proxy/internal/windivert"
 )
 
 const (
-	packetBufSize = 65535
+	packetBufSize    = 65535
+	dnsPacketBufSize = 4096
 
 	// Generous WinDivert queue limits for smooth video streaming under burst load.
 	divertQueueLen  = 8192
 	divertQueueTime = 2000             // ms
 	divertQueueSize = 16 * 1024 * 1024 // 16 MB
 
+	dnsQueueLen  = 4096
+	dnsQueueSize = 4 * 1024 * 1024 // 4 MB
+
+	maxConcurrentDNS    = 256
 	maxFlowIfaceEntries = 16384
 	flowIfaceTTL        = 5 * time.Minute
 )
@@ -44,12 +53,14 @@ type StatsSnapshot struct {
 	StartedAt      time.Time
 	ActiveTCPConns int64
 	TotalTCPConns  int64
+	DomainTCPConns int64
 	FailedTCPConns int64
 	UplinkBytes    int64
 	DownlinkBytes  int64
 	DroppedQUIC    int64
 	DroppedIPv6    int64
 	DNSHijacks     int64
+	FakeIPCount    int
 	RecvTCPPackets int64
 	InjectPackets  int64
 	InjectErrors   int64
@@ -68,21 +79,32 @@ type ifaceEntry struct {
 	lastSeen int64
 }
 
-// Engine orchestrates WinDivert capture/injection and the gVisor user-space TCP/IP stack.
+// Engine orchestrates WinDivert capture/injection, DNS hijacking (Fake-IP / Upstream),
+// and the gVisor user-space TCP/IP stack.
 // It has zero CLI or GUI dependencies so cmd/hotspot-cli and future cmd/hotspot-tray
 // can share the exact same core.
 type Engine struct {
 	cfg    config.Config
 	logger *slog.Logger
 
-	mu        sync.Mutex
-	state     State
-	startedAt time.Time
-	capHandle *windivert.Handle
-	injHandle *windivert.Handle
-	ns        *netstack.Stack
-	runCancel context.CancelFunc
-	doneCh    chan struct{}
+	mu         sync.Mutex
+	state      State
+	startedAt  time.Time
+	capHandle  *windivert.Handle
+	injHandle  *windivert.Handle
+	dnsHandle  *windivert.Handle
+	ns         *netstack.Stack
+	dnsHandler *dns.Handler
+	runCancel  context.CancelFunc
+	doneCh     chan struct{}
+
+	// Serializes concurrent WinDivertSend calls from TCP injectLoop and async DNS responders.
+	sendMu       sync.Mutex
+	lastWarnMu   sync.Mutex
+	lastSendWarn time.Time
+
+	dnsSem chan struct{}
+	dnsWG  sync.WaitGroup
 
 	tcpStats       netstack.TCPStats
 	droppedQUIC    atomic.Int64
@@ -113,6 +135,7 @@ func New(cfg config.Config, logger *slog.Logger) (*Engine, error) {
 		cfg:       cfg,
 		logger:    logger,
 		state:     StateStopped,
+		dnsSem:    make(chan struct{}, maxConcurrentDNS),
 		flowIface: make(map[flowKey]ifaceEntry, 256),
 	}, nil
 }
@@ -122,8 +145,8 @@ func (e *Engine) Config() config.Config {
 	return e.cfg
 }
 
-// Start opens the WinDivert handles, starts the gVisor netstack, and blocks until
-// ctx is canceled, Stop() is called, or an unrecoverable error occurs.
+// Start opens the WinDivert handles, starts DNS hijacking (when enabled) and the gVisor
+// netstack, and blocks until ctx is canceled, Stop() is called, or a fatal error occurs.
 func (e *Engine) Start(ctx context.Context) error {
 	forwardFilter, err := e.cfg.ForwardFilter()
 	if err != nil {
@@ -144,9 +167,47 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.mu.Unlock()
 	}
 
-	// Handle A: capture POST-NAT IPv4 TCP + UDP 443 + IPv6 on NETWORK_FORWARD.
+	var dnsHandler *dns.Handler
+	var dnsHandle *windivert.Handle
+	if e.cfg.DNSEnabled() {
+		dnsHandler, err = dns.NewHandler(dns.Options{
+			Mode:            e.cfg.DNSMode,
+			FakeIPPrefix:    e.cfg.ParsedFakeIPPrefix,
+			FakeIPCachePath: resolveCachePath(e.cfg.FakeIPCache),
+			UpstreamAddr:    e.cfg.DNSAddr(),
+			SocksAddr:       e.cfg.SocksAddr(),
+			FallbackDNSIP:   e.cfg.FallbackDNSIP,
+			FallbackDNSPort: e.cfg.FallbackDNSPort,
+			Debug:           e.cfg.Debug,
+			Logger:          e.logger,
+		})
+		if err != nil {
+			rollback()
+			return fmt.Errorf("初始化 DNS 劫持模块失败: %w", err)
+		}
+
+		gwDNSFilter, err := e.cfg.GatewayDNSFilter()
+		if err != nil {
+			rollback()
+			return err
+		}
+		// Handle C: capture hotspot client UDP 53 destined to hotspot gateway on Layer.NETWORK.
+		dnsHandle, err = windivert.Open(gwDNSFilter, windivert.LayerNetwork, 0, windivert.FlagDefault)
+		if err != nil {
+			rollback()
+			return fmt.Errorf("打开 WinDivert 网关 DNS 捕获句柄失败: %w", err)
+		}
+		_ = dnsHandle.SetParam(windivert.ParamQueueLen, dnsQueueLen)
+		_ = dnsHandle.SetParam(windivert.ParamQueueTime, divertQueueTime)
+		_ = dnsHandle.SetParam(windivert.ParamQueueSize, dnsQueueSize)
+	}
+
+	// Handle A: capture POST-NAT IPv4 TCP + UDP 443 (+ UDP 53 when DNS enabled) + IPv6 on NETWORK_FORWARD.
 	capHandle, err := windivert.Open(forwardFilter, windivert.LayerNetworkForward, 0, windivert.FlagDefault)
 	if err != nil {
+		if dnsHandle != nil {
+			_ = dnsHandle.Close()
+		}
 		rollback()
 		return fmt.Errorf("打开 WinDivert 转发层捕获句柄失败: %w", err)
 	}
@@ -156,17 +217,26 @@ func (e *Engine) Start(ctx context.Context) error {
 	_ = capHandle.SetParam(windivert.ParamQueueTime, divertQueueTime)
 	_ = capHandle.SetParam(windivert.ParamQueueSize, divertQueueSize)
 
-	// Handle B: inject netstack return packets as INBOUND on NETWORK layer.
+	// Handle B: inject netstack TCP & DNS return packets on NETWORK layer.
 	injHandle, err := windivert.Open("false", windivert.LayerNetwork, 0, windivert.FlagSendOnly)
 	if err != nil {
 		_ = capHandle.Close()
+		if dnsHandle != nil {
+			_ = dnsHandle.Close()
+		}
 		rollback()
 		return fmt.Errorf("打开 WinDivert 回注句柄失败: %w", err)
+	}
+
+	var resolver netstack.DomainResolver
+	if dnsHandler != nil {
+		resolver = dnsHandler
 	}
 
 	ns, err := netstack.New(netstack.Options{
 		SocksAddr: e.cfg.SocksAddr(),
 		MTU:       netstack.DefaultMTU,
+		Resolver:  resolver,
 		Debug:     e.cfg.Debug,
 		Logger:    e.logger,
 		Stats:     &e.tcpStats,
@@ -174,37 +244,51 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err != nil {
 		_ = injHandle.Close()
 		_ = capHandle.Close()
+		if dnsHandle != nil {
+			_ = dnsHandle.Close()
+		}
 		rollback()
 		return fmt.Errorf("初始化 gVisor Netstack 失败: %w", err)
 	}
 
-	runCtx, runCancel := context.WithCancel(ctx)
+	// Use an independent context for injectLoop so it can still flush RST packets
+	// to mobile clients for ~80ms after the caller cancels ctx (Ctrl+C).
+	runCtx, runCancel := context.WithCancel(context.Background())
 	doneCh := make(chan struct{})
 
 	e.mu.Lock()
 	e.capHandle = capHandle
 	e.injHandle = injHandle
+	e.dnsHandle = dnsHandle
 	e.ns = ns
+	e.dnsHandler = dnsHandler
 	e.runCancel = runCancel
 	e.doneCh = doneCh
 	e.startedAt = time.Now()
 	e.state = StateRunning
 	e.mu.Unlock()
 
+	restoredFakeIPs := 0
+	if dnsHandler != nil {
+		restoredFakeIPs = dnsHandler.FakeIPCount()
+	}
+
 	e.logger.Info("透明代理引擎已启动",
 		"host_ip", e.cfg.HostIP,
 		"hotspot_cidr", e.cfg.HotspotCIDR,
 		"socks5", e.cfg.SocksAddr(),
+		"dns_mode", e.cfg.DNSMode,
+		"fakeip_restored", restoredFakeIPs,
 		"udp_mode", e.cfg.UDPMode,
 	)
 
 	var loopWG sync.WaitGroup
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 
 	loopWG.Add(2)
 	go func() {
 		defer loopWG.Done()
-		if err := e.recvLoop(runCtx, capHandle, ns); err != nil {
+		if err := e.recvLoop(runCtx, capHandle, injHandle, ns, dnsHandler); err != nil {
 			errCh <- err
 		}
 	}()
@@ -214,23 +298,37 @@ func (e *Engine) Start(ctx context.Context) error {
 			errCh <- err
 		}
 	}()
+	if dnsHandle != nil && dnsHandler != nil {
+		loopWG.Add(1)
+		go func() {
+			defer loopWG.Done()
+			if err := e.gatewayDNSLoop(runCtx, dnsHandle, injHandle, dnsHandler); err != nil {
+				errCh <- err
+			}
+		}()
+	}
 
 	var runErr error
 	select {
+	case <-ctx.Done():
 	case <-runCtx.Done():
 	case err := <-errCh:
 		runErr = err
 	}
 
-	// Tear down in strict order so hotspot clients immediately resume direct connectivity.
+	// Tear down in strict order so hotspot clients immediately receive RSTs for
+	// active Fake-IP connections, Fake-IP cache is saved, and direct routing resumes.
 	e.shutdownResources()
 	loopWG.Wait()
+	e.dnsWG.Wait()
 
 	e.mu.Lock()
 	e.state = StateStopped
 	e.capHandle = nil
 	e.injHandle = nil
+	e.dnsHandle = nil
 	e.ns = nil
+	e.dnsHandler = nil
 	e.runCancel = nil
 	close(doneCh)
 	e.doneCh = nil
@@ -260,22 +358,45 @@ func (e *Engine) Stop() error {
 
 func (e *Engine) shutdownResources() {
 	e.mu.Lock()
-	if e.state == StateRunning || e.state == StateStarting {
-		e.state = StateStopping
+	if e.state == StateStopped || e.state == StateStopping {
+		e.mu.Unlock()
+		return
 	}
+	e.state = StateStopping
 	capH := e.capHandle
+	dnsH := e.dnsHandle
 	injH := e.injHandle
 	ns := e.ns
+	dh := e.dnsHandler
 	cancel := e.runCancel
 	e.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	// Close capture handle first so Windows immediately stops diverting hotspot packets.
+	// 1. Close capture handles first so Windows immediately stops diverting new traffic & DNS.
 	if capH != nil {
 		_ = capH.Close()
 	}
+	if dnsH != nil {
+		_ = dnsH.Close()
+	}
+
+	// 2. Send TCP RST to all active phone sockets while injectLoop + injH are still alive,
+	// so mobile devices drop Fake-IP sockets immediately instead of hanging.
+	if ns != nil {
+		ns.AbortActive()
+		time.Sleep(80 * time.Millisecond)
+	}
+
+	// 3. Cancel loops and persist Fake-IP cache to disk so next startup has zero stale IPs.
+	if cancel != nil {
+		cancel()
+	}
+	if dh != nil {
+		if err := dh.Close(); err != nil {
+			e.logger.Warn("保存 Fake-IP 缓存失败", "err", err)
+		}
+	}
+
+	// 4. Close netstack and injection handle.
 	if ns != nil {
 		ns.Close()
 	}
@@ -284,17 +405,33 @@ func (e *Engine) shutdownResources() {
 	}
 }
 
+func resolveCachePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), p)
+	}
+	return p
+}
+
 // Stats returns a thread-safe snapshot of current engine metrics.
 func (e *Engine) Stats() StatsSnapshot {
 	e.mu.Lock()
 	state := e.state
 	startedAt := e.startedAt
 	ns := e.ns
+	dh := e.dnsHandler
 	e.mu.Unlock()
 
 	var diag netstack.StackDiagnostics
 	if ns != nil {
 		diag = ns.Diagnostics()
+	}
+	fakeIPCount := 0
+	if dh != nil {
+		fakeIPCount = dh.FakeIPCount()
 	}
 
 	return StatsSnapshot{
@@ -302,12 +439,14 @@ func (e *Engine) Stats() StatsSnapshot {
 		StartedAt:      startedAt,
 		ActiveTCPConns: e.tcpStats.ActiveConns.Load(),
 		TotalTCPConns:  e.tcpStats.TotalConns.Load(),
+		DomainTCPConns: e.tcpStats.DomainConns.Load(),
 		FailedTCPConns: e.tcpStats.FailedConns.Load(),
 		UplinkBytes:    e.tcpStats.UplinkBytes.Load(),
 		DownlinkBytes:  e.tcpStats.DownlinkBytes.Load(),
 		DroppedQUIC:    e.droppedQUIC.Load(),
 		DroppedIPv6:    e.droppedIPv6.Load(),
 		DNSHijacks:     e.dnsHijacks.Load(),
+		FakeIPCount:    fakeIPCount,
 		RecvTCPPackets: e.recvTCPPackets.Load(),
 		InjectPackets:  e.injectPackets.Load(),
 		InjectErrors:   e.injectErrors.Load(),
@@ -315,7 +454,13 @@ func (e *Engine) Stats() StatsSnapshot {
 	}
 }
 
-func (e *Engine) recvLoop(ctx context.Context, capHandle *windivert.Handle, ns *netstack.Stack) error {
+func (e *Engine) recvLoop(
+	ctx context.Context,
+	capHandle *windivert.Handle,
+	injHandle *windivert.Handle,
+	ns *netstack.Stack,
+	dnsHandler *dns.Handler,
+) error {
 	buf := make([]byte, packetBufSize)
 	var addr windivert.Address
 
@@ -325,7 +470,7 @@ func (e *Engine) recvLoop(ctx context.Context, capHandle *windivert.Handle, ns *
 			if ctx.Err() != nil || windivert.IsClosedError(err) {
 				return nil
 			}
-			return fmt.Errorf("WinDivertRecv 异常: %w", err)
+			return fmt.Errorf("WinDivertRecv(Forward) 异常: %w", err)
 		}
 		if n <= 0 {
 			continue
@@ -345,9 +490,17 @@ func (e *Engine) recvLoop(ctx context.Context, capHandle *windivert.Handle, ns *
 
 		proto := raw[9]
 		switch proto {
-		case 17: // UDP (Phase 1 filter captures UDP 443 QUIC only)
+		case 17: // UDP: either DNS (port 53) or QUIC (port 443)
+			ihl := int(raw[0]&0x0f) * 4
+			if dnsHandler != nil && ihl >= 20 && len(raw) >= ihl+8 {
+				dstPort := binary.BigEndian.Uint16(raw[ihl+2 : ihl+4])
+				if dstPort == 53 {
+					// Hardcoded external DNS: reply INBOUND to physical NIC so ICS NAT reverses it.
+					e.dispatchUDPDNS(ctx, injHandle, dnsHandler, raw, addr.IfIdx, addr.SubIfIdx, false)
+					continue
+				}
+			}
 			e.droppedQUIC.Add(1)
-			continue
 
 		case 6: // TCP
 			e.recvTCPPackets.Add(1)
@@ -362,9 +515,107 @@ func (e *Engine) recvLoop(ctx context.Context, capHandle *windivert.Handle, ns *
 	}
 }
 
-func (e *Engine) injectLoop(ctx context.Context, injHandle *windivert.Handle, ns *netstack.Stack) error {
-	var lastWarn time.Time
+func (e *Engine) gatewayDNSLoop(
+	ctx context.Context,
+	dnsHandle *windivert.Handle,
+	injHandle *windivert.Handle,
+	dnsHandler *dns.Handler,
+) error {
+	buf := make([]byte, dnsPacketBufSize)
+	var addr windivert.Address
 
+	for {
+		n, err := dnsHandle.Recv(buf, &addr)
+		if err != nil {
+			if ctx.Err() != nil || windivert.IsClosedError(err) {
+				return nil
+			}
+			return fmt.Errorf("WinDivertRecv(GatewayDNS) 异常: %w", err)
+		}
+		if n < 28 {
+			continue
+		}
+
+		raw := buf[:n]
+		if raw[0]>>4 != 4 || raw[9] != 17 {
+			continue
+		}
+
+		// Hotspot gateway DNS: reply OUTBOUND onto hotspot NIC directly back to phone.
+		e.dispatchUDPDNS(ctx, injHandle, dnsHandler, raw, addr.IfIdx, addr.SubIfIdx, true)
+	}
+}
+
+func (e *Engine) dispatchUDPDNS(
+	ctx context.Context,
+	injHandle *windivert.Handle,
+	dnsHandler *dns.Handler,
+	raw []byte,
+	ifIdx, subIfIdx uint32,
+	outbound bool,
+) {
+	ihl := int(raw[0]&0x0f) * 4
+	if ihl < 20 || len(raw) < ihl+8+12 {
+		return
+	}
+
+	var srcIP, dstIP [4]byte
+	copy(srcIP[:], raw[12:16])
+	copy(dstIP[:], raw[16:20])
+
+	srcPort := binary.BigEndian.Uint16(raw[ihl : ihl+2])
+	dstPort := binary.BigEndian.Uint16(raw[ihl+2 : ihl+4])
+	udpLen := int(binary.BigEndian.Uint16(raw[ihl+4 : ihl+6]))
+	if udpLen < 8 || ihl+udpLen > len(raw) {
+		udpLen = len(raw) - ihl
+	}
+	if udpLen <= 8 {
+		return
+	}
+
+	query := make([]byte, udpLen-8)
+	copy(query, raw[ihl+8:ihl+udpLen])
+
+	select {
+	case e.dnsSem <- struct{}{}:
+	default:
+		// Drop excess DNS queries if concurrency cap is reached.
+		return
+	}
+
+	e.dnsHijacks.Add(1)
+	e.dnsWG.Add(1)
+	go func() {
+		defer e.dnsWG.Done()
+		defer func() { <-e.dnsSem }()
+
+		respPayload, err := dnsHandler.HandleQuery(ctx, query)
+		if err != nil || len(respPayload) == 0 {
+			if err != nil && e.cfg.Debug && ctx.Err() == nil {
+				e.logger.Debug("DNS 处理失败", "err", err)
+			}
+			return
+		}
+
+		// Swap src/dst IP and port to form the reply packet.
+		respPkt, err := dns.BuildIPv4UDPPacket(dstIP, srcIP, dstPort, srcPort, respPayload)
+		if err != nil {
+			return
+		}
+
+		sendAddr := windivert.Address{
+			Layer:    uint8(windivert.LayerNetwork),
+			IfIdx:    ifIdx,
+			SubIfIdx: subIfIdx,
+		}
+		sendAddr.SetOutbound(outbound)
+		windivert.HelperCalcChecksums(respPkt, &sendAddr, windivert.ChecksumAll)
+
+		e.sendPacket(ctx, injHandle, respPkt, &sendAddr)
+	}()
+}
+
+func (e *Engine) injectLoop(ctx context.Context, injHandle *windivert.Handle, ns *netstack.Stack) error {
 	for {
 		pkt := ns.ReadOutbound(ctx)
 		if pkt == nil {
@@ -383,31 +634,49 @@ func (e *Engine) injectLoop(ctx context.Context, injHandle *windivert.Handle, ns
 			}
 			windivert.HelperCalcChecksums(raw, &sendAddr, windivert.ChecksumAll)
 
-			if _, err := injHandle.Send(raw, &sendAddr); err != nil {
-				if ctx.Err() != nil || windivert.IsClosedError(err) {
-					view.Release()
-					pkt.DecRef()
-					return nil
-				}
-				errCount := e.injectErrors.Add(1)
-				if e.cfg.Debug || errCount <= 5 || time.Since(lastWarn) >= 5*time.Second {
-					lastWarn = time.Now()
-					e.logger.Warn("WinDivertSend 回注失败",
-						"count", errCount,
-						"ifIdx", ifIdx,
-						"subIfIdx", subIfIdx,
-						"len", len(raw),
-						"err", err,
-					)
-				}
-			} else {
-				e.injectPackets.Add(1)
+			if closed := e.sendPacket(ctx, injHandle, raw, &sendAddr); closed {
+				view.Release()
+				pkt.DecRef()
+				return nil
 			}
 		}
 
 		view.Release()
 		pkt.DecRef()
 	}
+}
+
+func (e *Engine) sendPacket(ctx context.Context, injHandle *windivert.Handle, raw []byte, addr *windivert.Address) (closed bool) {
+	e.sendMu.Lock()
+	_, err := injHandle.Send(raw, addr)
+	e.sendMu.Unlock()
+
+	if err != nil {
+		if ctx.Err() != nil || windivert.IsClosedError(err) {
+			return true
+		}
+		errCount := e.injectErrors.Add(1)
+		e.lastWarnMu.Lock()
+		shouldWarn := e.cfg.Debug || errCount <= 5 || time.Since(e.lastSendWarn) >= 5*time.Second
+		if shouldWarn {
+			e.lastSendWarn = time.Now()
+		}
+		e.lastWarnMu.Unlock()
+		if shouldWarn {
+			e.logger.Warn("WinDivertSend 回注失败",
+				"count", errCount,
+				"ifIdx", addr.IfIdx,
+				"subIfIdx", addr.SubIfIdx,
+				"outbound", addr.Outbound(),
+				"len", len(raw),
+				"err", err,
+			)
+		}
+		return false
+	}
+
+	e.injectPackets.Add(1)
+	return false
 }
 
 func packIface(ifIdx, subIfIdx uint32) uint64 {
@@ -449,7 +718,6 @@ func (e *Engine) recordOutboundIface(ipv4TCP []byte, ifIdx, subIfIdx uint32) {
 				delete(e.flowIface, k)
 			}
 		}
-		// Hard cap fallback if all entries are fresh.
 		if len(e.flowIface) >= maxFlowIfaceEntries {
 			clear(e.flowIface)
 		}

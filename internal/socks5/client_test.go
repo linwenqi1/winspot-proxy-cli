@@ -111,3 +111,73 @@ func TestClientDialIPRejected(t *testing.T) {
 		t.Fatalf("expected error on rejected SOCKS5 CONNECT, got nil")
 	}
 }
+
+func TestClientDialDomainSuccess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer ln.Close()
+
+	gotDomain := make(chan string, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+
+		var g [3]byte
+		if _, err := io.ReadFull(conn, g[:]); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{0x05, 0x00})
+
+		var hdr [5]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return
+		}
+		if hdr[0] != 0x05 || hdr[1] != 0x01 || hdr[3] != 0x03 {
+			_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		dlen := int(hdr[4])
+		rest := make([]byte, dlen+2)
+		if _, err := io.ReadFull(conn, rest); err != nil {
+			return
+		}
+		domain := string(rest[:dlen])
+		port := binary.BigEndian.Uint16(rest[dlen : dlen+2])
+		if domain != "www.google.com" || port != 443 {
+			_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		gotDomain <- domain
+
+		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1e, 0xd9})
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	client := NewClient(ln.Addr().String())
+	conn, err := client.DialDomain(context.Background(), "www.google.com.", 443)
+	if err != nil {
+		t.Fatalf("DialDomain() unexpected error: %v", err)
+	}
+	defer conn.Close()
+
+	if d := <-gotDomain; d != "www.google.com" {
+		t.Fatalf("got domain %q, want www.google.com", d)
+	}
+
+	msg := []byte("socks5h ok")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	reply := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("ReadFull() error: %v", err)
+	}
+	if !bytes.Equal(reply, msg) {
+		t.Fatalf("echo mismatch: got %q want %q", reply, msg)
+	}
+}

@@ -13,6 +13,10 @@ import (
 const (
 	UDPModeDropQUIC = "drop-quic"
 	UDPModeSOCKS5   = "socks5"
+
+	DNSModeFakeIP   = "fakeip"
+	DNSModeUpstream = "upstream"
+	DNSModeOff      = "off"
 )
 
 // Config holds runtime configuration for the transparent proxy engine.
@@ -24,6 +28,10 @@ type Config struct {
 	SocksIP       string
 	SocksPort     int
 	HostIP        string
+	DNSMode       string
+	FakeIPCIDR    string
+	FakeIPCache   string
+	FallbackDNS   string
 	DNSIP         string
 	DNSPort       int
 	EnableDNS     bool
@@ -32,18 +40,21 @@ type Config struct {
 	Debug         bool
 
 	// Computed & cached during Validate / Prepare.
-	HotspotPrefix netip.Prefix
-	NetStartIP    netip.Addr
-	NetEndIP      netip.Addr
-	ClientStartIP netip.Addr
-	ClientEndIP   netip.Addr
-	ParsedGW      netip.Addr
-	ParsedHostIP  netip.Addr
-	ParsedSocksIP netip.Addr
-	ParsedDNSIP   netip.Addr
+	HotspotPrefix      netip.Prefix
+	NetStartIP         netip.Addr
+	NetEndIP           netip.Addr
+	ClientStartIP      netip.Addr
+	ClientEndIP        netip.Addr
+	ParsedGW           netip.Addr
+	ParsedHostIP       netip.Addr
+	ParsedSocksIP      netip.Addr
+	ParsedDNSIP        netip.Addr
+	ParsedFakeIPPrefix netip.Prefix
+	FallbackDNSIP      netip.Addr
+	FallbackDNSPort    uint16
 }
 
-// Default returns the CLI default configuration defined in PLAN.md.
+// Default returns the CLI default configuration.
 func Default() Config {
 	return Config{
 		HotspotCIDR:   "192.168.137.0/24",
@@ -51,13 +62,22 @@ func Default() Config {
 		SocksIP:       "127.0.0.1",
 		SocksPort:     7890,
 		HostIP:        "",
+		DNSMode:       DNSModeFakeIP,
+		FakeIPCIDR:    "198.19.0.0/16",
+		FakeIPCache:   "fakeip-cache.json",
+		FallbackDNS:   "1.1.1.1:53",
 		DNSIP:         "127.0.0.1",
 		DNSPort:       1053,
-		EnableDNS:     false,
+		EnableDNS:     true,
 		UDPMode:       UDPModeDropQUIC,
 		StatsInterval: 30 * time.Second,
 		Debug:         false,
 	}
+}
+
+// DNSEnabled reports whether DNS hijacking is active.
+func (c Config) DNSEnabled() bool {
+	return c.DNSMode != "" && c.DNSMode != DNSModeOff
 }
 
 // Validate checks all configuration fields and computes CIDR boundary addresses.
@@ -107,6 +127,54 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("无效的 SOCKS5 端口 --socks-port %d（有效范围 1-65535）", c.SocksPort)
 	}
 
+	dnsMode := strings.ToLower(strings.TrimSpace(c.DNSMode))
+	if dnsMode == "" {
+		if c.EnableDNS {
+			dnsMode = DNSModeFakeIP
+		} else {
+			dnsMode = DNSModeOff
+		}
+	}
+	switch dnsMode {
+	case DNSModeFakeIP, DNSModeUpstream, DNSModeOff:
+	default:
+		return fmt.Errorf("不支持的 --dns-mode %q（可选: %s, %s, %s）", c.DNSMode, DNSModeFakeIP, DNSModeUpstream, DNSModeOff)
+	}
+	c.DNSMode = dnsMode
+	c.EnableDNS = dnsMode != DNSModeOff
+
+	fakePrefix, err := netip.ParsePrefix(strings.TrimSpace(c.FakeIPCIDR))
+	if err != nil {
+		return fmt.Errorf("无效的 Fake-IP 网段 --fakeip-cidr %q: %w", c.FakeIPCIDR, err)
+	}
+	if !fakePrefix.Addr().Is4() {
+		return fmt.Errorf("Fake-IP 网段 --fakeip-cidr %q 必须是 IPv4 CIDR", c.FakeIPCIDR)
+	}
+	if fakePrefix.Bits() < 16 || fakePrefix.Bits() > 24 {
+		return fmt.Errorf("Fake-IP 网段 --fakeip-cidr %q 掩码长度必须在 /16 到 /24 之间", c.FakeIPCIDR)
+	}
+	fakeMasked := fakePrefix.Masked()
+	if fakeMasked.Overlaps(masked) {
+		return fmt.Errorf("Fake-IP 网段 %s 不能与热点网段 %s 重叠", fakeMasked, masked)
+	}
+	fakeStart, fakeEnd := ipv4PrefixBounds(fakeMasked)
+	if fakeEnd.As4()[0] >= 224 || fakeStart.IsLoopback() || fakeStart.IsUnspecified() {
+		return fmt.Errorf("Fake-IP 网段 %s 必须位于常规单播 IPv4 地址段内（推荐 198.19.0.0/16）", fakeMasked)
+	}
+
+	fbHost, fbPortStr, err := net.SplitHostPort(strings.TrimSpace(c.FallbackDNS))
+	if err != nil {
+		return fmt.Errorf("无效的备用 DNS 地址 --fallback-dns %q（应为 ip:port）: %w", c.FallbackDNS, err)
+	}
+	fbIP, err := parseIPv4(fbHost)
+	if err != nil {
+		return fmt.Errorf("无效的备用 DNS IP %q: %w", fbHost, err)
+	}
+	fbPort, err := strconv.Atoi(fbPortStr)
+	if err != nil || fbPort < 1 || fbPort > 65535 {
+		return fmt.Errorf("无效的备用 DNS 端口 %q（有效范围 1-65535）", fbPortStr)
+	}
+
 	dnsIP, err := parseIPv4(c.DNSIP)
 	if err != nil {
 		return fmt.Errorf("无效的上游 DNS 地址 --dns-ip %q: %w", c.DNSIP, err)
@@ -149,6 +217,11 @@ func (c *Config) Validate() error {
 	c.ParsedSocksIP = socksIP
 	c.DNSIP = dnsIP.String()
 	c.ParsedDNSIP = dnsIP
+	c.FakeIPCIDR = fakeMasked.String()
+	c.ParsedFakeIPPrefix = fakeMasked
+	c.FallbackDNSIP = fbIP
+	c.FallbackDNSPort = uint16(fbPort)
+	c.FallbackDNS = net.JoinHostPort(fbIP.String(), strconv.Itoa(fbPort))
 	c.ParsedHostIP = hostIP
 
 	return nil
@@ -230,15 +303,21 @@ func (c Config) ForwardFilter() (string, error) {
 		return "", fmt.Errorf("热点网段边界尚未计算，请先调用 Validate()")
 	}
 
+	udpClause := "(udp and udp.DstPort == 443)"
+	if c.DNSEnabled() {
+		udpClause = "(udp and (udp.DstPort == 443 or udp.DstPort == 53))"
+	}
+
 	return fmt.Sprintf(
-		"(ipv6) or (ip and ip.SrcAddr == %s and (ip.DstAddr < %s or ip.DstAddr > %s) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and udp.DstPort == 443)))",
+		"(ipv6) or (ip and ip.SrcAddr == %s and (ip.DstAddr < %s or ip.DstAddr > %s) and ip.DstAddr < 224.0.0.0 and (tcp or %s))",
 		c.ParsedHostIP.String(),
 		c.NetStartIP.String(),
 		c.NetEndIP.String(),
+		udpClause,
 	), nil
 }
 
-// GatewayDNSFilter builds the Phase 2 WinDivert NETWORK filter for local hotspot gateway DNS hijacking.
+// GatewayDNSFilter builds the WinDivert NETWORK filter for local hotspot gateway DNS hijacking (Handle C).
 func (c Config) GatewayDNSFilter() (string, error) {
 	if !c.ClientStartIP.IsValid() || !c.ClientEndIP.IsValid() || !c.ParsedGW.IsValid() {
 		return "", fmt.Errorf("热点网段与网关尚未校验，请先调用 Validate()")

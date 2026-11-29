@@ -50,10 +50,15 @@ func TestAddressLayout(t *testing.T) {
 }
 
 func TestHelperCompileFilterAndCalcChecksums(t *testing.T) {
-	// Verify Phase 1 dynamic filter compiles cleanly with real WinDivert.dll.
-	filter := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and udp.DstPort == 443)))"
-	if err := HelperCompileFilter(filter, LayerNetworkForward); err != nil {
+	// Verify Phase 1 & Phase 2 dynamic filters compile cleanly with real WinDivert.dll.
+	filterPhase1 := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and udp.DstPort == 443)))"
+	if err := HelperCompileFilter(filterPhase1, LayerNetworkForward); err != nil {
 		t.Fatalf("HelperCompileFilter(Phase 1 filter) failed: %v", err)
+	}
+
+	filterPhase2 := "(ipv6) or (ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and (udp.DstPort == 443 or udp.DstPort == 53))))"
+	if err := HelperCompileFilter(filterPhase2, LayerNetworkForward); err != nil {
+		t.Fatalf("HelperCompileFilter(Phase 2 forward filter) failed: %v", err)
 	}
 
 	// Verify Phase 2 gateway DNS filter also compiles cleanly.

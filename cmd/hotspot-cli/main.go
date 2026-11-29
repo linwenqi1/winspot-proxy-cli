@@ -24,13 +24,36 @@ func main() {
 	flag.StringVar(&cfg.SocksIP, "socks-ip", cfg.SocksIP, "SOCKS5 代理 IP")
 	flag.IntVar(&cfg.SocksPort, "socks-port", cfg.SocksPort, "SOCKS5 代理端口 (1-65535)")
 	flag.StringVar(&cfg.HostIP, "host-ip", cfg.HostIP, "宿主机出网 IP（留空则自动探测）")
-	flag.StringVar(&cfg.DNSIP, "dns-ip", cfg.DNSIP, "[Phase 2] 上游代理 DNS IP")
-	flag.IntVar(&cfg.DNSPort, "dns-port", cfg.DNSPort, "[Phase 2] 上游代理 DNS 端口")
-	flag.BoolVar(&cfg.EnableDNS, "enable-dns", cfg.EnableDNS, "[Phase 2] 是否启用 DNS 劫持")
-	flag.StringVar(&cfg.UDPMode, "udp-mode", cfg.UDPMode, "UDP 策略: drop-quic 或 socks5 (Phase 2)")
+	flag.StringVar(&cfg.DNSMode, "dns-mode", cfg.DNSMode, "DNS 劫持模式: fakeip (内置 Fake-IP + socks5h), upstream (转发上游 UDP DNS), off (关闭)")
+	flag.StringVar(&cfg.FakeIPCIDR, "fakeip-cidr", cfg.FakeIPCIDR, "Fake-IP 虚拟地址池网段 (IPv4 CIDR)")
+	flag.StringVar(&cfg.FakeIPCache, "fakeip-cache", cfg.FakeIPCache, "Fake-IP 映射持久化缓存文件（留空则不落盘）")
+	flag.StringVar(&cfg.FallbackDNS, "fallback-dns", cfg.FallbackDNS, "Fake-IP 模式下非 A/AAAA 记录走 SOCKS5 TCP 查询的备用 DNS")
+	flag.StringVar(&cfg.DNSIP, "dns-ip", cfg.DNSIP, "[upstream 模式] 上游代理 DNS IP")
+	flag.IntVar(&cfg.DNSPort, "dns-port", cfg.DNSPort, "[upstream 模式] 上游代理 DNS 端口")
+	flag.BoolVar(&cfg.EnableDNS, "enable-dns", cfg.EnableDNS, "是否启用 DNS 劫持（设为 false 等价于 --dns-mode=off）")
+	flag.StringVar(&cfg.UDPMode, "udp-mode", cfg.UDPMode, "UDP 策略: drop-quic 或 socks5 (后续扩展)")
 	flag.DurationVar(&cfg.StatsInterval, "stats-interval", cfg.StatsInterval, "控制台打印运行统计的间隔")
-	flag.BoolVar(&cfg.Debug, "debug", cfg.Debug, "开启单连接调试日志")
+	flag.BoolVar(&cfg.Debug, "debug", cfg.Debug, "开启单连接与 DNS 调试日志")
 	flag.Parse()
+
+	// Reconcile --enable-dns compatibility flag with --dns-mode when caller passed --enable-dns explicitly.
+	dnsModeSet := false
+	enableDNSSet := false
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "dns-mode":
+			dnsModeSet = true
+		case "enable-dns":
+			enableDNSSet = true
+		}
+	})
+	if enableDNSSet && !dnsModeSet {
+		if !cfg.EnableDNS {
+			cfg.DNSMode = config.DNSModeOff
+		} else if cfg.DNSMode == config.DNSModeOff {
+			cfg.DNSMode = config.DNSModeFakeIP
+		}
+	}
 
 	logLevel := slog.LevelInfo
 	if cfg.Debug {
@@ -70,17 +93,22 @@ func main() {
 		logger.Info("SOCKS5 代理连通性探测正常", "socks5", cfg.SocksAddr())
 	}
 
-	if cfg.EnableDNS {
-		logger.Warn("当前为 Phase 1 版本，--enable-dns 将在 Phase 2 启用，本次运行暂不劫持 DNS")
-	}
 	if cfg.UDPMode == config.UDPModeSOCKS5 {
-		logger.Warn("当前为 Phase 1 版本，--udp-mode=socks5 将在 Phase 2 启用，本次运行仍按 drop-quic 丢弃 UDP 443")
+		logger.Warn("当前版本非 53/443 的 UDP 代理尚未启用，本次运行仍按 drop-quic 丢弃 UDP 443")
 	}
 
-	filter, err := cfg.ForwardFilter()
+	fwdFilter, err := cfg.ForwardFilter()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[错误] 生成过滤规则失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[错误] 生成转发层过滤规则失败: %v\n", err)
 		os.Exit(1)
+	}
+	gwDNSFilter := ""
+	if cfg.DNSEnabled() {
+		gwDNSFilter, err = cfg.GatewayDNSFilter()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[错误] 生成网关 DNS 过滤规则失败: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	hostIPSource := "手动指定"
@@ -88,17 +116,29 @@ func main() {
 		hostIPSource = "自动探测"
 	}
 
+	dnsSummary := "关闭 (off)"
+	switch cfg.DNSMode {
+	case config.DNSModeFakeIP:
+		dnsSummary = fmt.Sprintf("fakeip -> socks5h (地址池 %s, TTL=1s, 备用 TCP DNS %s)", cfg.FakeIPCIDR, cfg.FallbackDNS)
+	case config.DNSModeUpstream:
+		dnsSummary = fmt.Sprintf("upstream -> %s", cfg.DNSAddr())
+	}
+
 	fmt.Println("============================================================")
-	fmt.Println(" Windows 热点透明代理 (Phase 1 MVP - WinDivert + gVisor)")
+	fmt.Println(" Windows 热点透明代理 (WinDivert + gVisor + SOCKS5h Fake-IP)")
 	fmt.Println("============================================================")
 	fmt.Printf(" 热点网段   : %s (范围 %s - %s, 客户端 %s - %s)\n",
 		cfg.HotspotCIDR, cfg.NetStartIP, cfg.NetEndIP, cfg.ClientStartIP, cfg.ClientEndIP)
 	fmt.Printf(" 热点网关   : %s\n", cfg.HotspotGW)
 	fmt.Printf(" 宿主机 IP  : %s (%s)\n", hostIP, hostIPSource)
 	fmt.Printf(" SOCKS5 目标: %s\n", cfg.SocksAddr())
+	fmt.Printf(" DNS 策略   : %s\n", dnsSummary)
 	fmt.Printf(" UDP 策略   : %s\n", cfg.UDPMode)
 	fmt.Printf(" 统计间隔   : %s\n", cfg.StatsInterval)
-	fmt.Printf(" 过滤表达式 : %s\n", filter)
+	fmt.Printf(" 转发过滤器 : %s\n", fwdFilter)
+	if gwDNSFilter != "" {
+		fmt.Printf(" 网关DNS过滤: %s\n", gwDNSFilter)
+	}
 	fmt.Println(" 按 Ctrl+C 停止代理并立即恢复热点直连...")
 	fmt.Println("============================================================")
 
@@ -145,13 +185,16 @@ func printStats(label string, s engine.StatsSnapshot) {
 		uptime = time.Since(s.StartedAt).Truncate(time.Second)
 	}
 	d := s.StackDiag
-	fmt.Printf("[%s] 状态=%s 运行=%s | TCP 活跃=%d 累计=%d 失败=%d | 上行=%s 下行=%s | 收包=%d 回注=%d(错=%d) | 丢弃 QUIC=%d IPv6=%d | 协议栈 csum=%d inv=%d retx=%d to=%d rst=%d q=%d\n",
+	fmt.Printf("[%s] 状态=%s 运行=%s | TCP 活跃=%d 累计=%d(域名=%d) 失败=%d | DNS 劫持=%d(池=%d) | 上行=%s 下行=%s | 收包=%d 回注=%d(错=%d) | 丢弃 QUIC=%d IPv6=%d | 协议栈 csum=%d inv=%d retx=%d to=%d rst=%d q=%d\n",
 		label,
 		s.State,
 		uptime,
 		s.ActiveTCPConns,
 		s.TotalTCPConns,
+		s.DomainTCPConns,
 		s.FailedTCPConns,
+		s.DNSHijacks,
+		s.FakeIPCount,
 		formatBytes(s.UplinkBytes),
 		formatBytes(s.DownlinkBytes),
 		s.RecvTCPPackets,
