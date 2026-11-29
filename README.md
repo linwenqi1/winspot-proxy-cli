@@ -20,7 +20,7 @@
   - 同时兼容 `--dns-mode upstream`（转发本地代理 DNS 端口）与 `--dns-mode off`。
 - **生产级用户态 TCP 协议栈**：基于 gVisor Netstack，启用 `Cubic` 拥塞控制、`RACK` 丢包检测、`SACK` 与接收窗口自动调节；自动丢弃转发层 IPv6 与 UDP 443（QUIC）迫使 App 回落 IPv4 TCP。
 - **优雅退出、立刻恢复直连**：`Ctrl+C` 时优先关闭捕获句柄、向活跃连接冲刷 `TCP RST`、原子保存 Fake-IP 缓存，手机瞬间恢复热点默认直连。
-- **引擎与入口完全解耦**：核心层 `internal/engine` 无任何 UI 依赖（暴露 `New / Start / Stop / Stats`），当前提供命令行工具 `cmd/hotspot-cli`，后续可直接无痛接入 Windows 系统托盘 `cmd/hotspot-tray`。
+- **引擎与入口完全解耦**：核心层 `internal/engine` 无任何 CLI/UI 依赖（暴露 `New / Start / Stop / Stats`），便于独立复用与扩展。
 
 ---
 
@@ -68,8 +68,7 @@ hotspot-proxy/
 │   ├── EXPERIMENTS.md             # 前期实机实验发现与工程排障记录
 │   └── THIRD_PARTY.md             # 第三方组件架构作用与开源许可说明
 ├── cmd/
-│   ├── hotspot-cli/               # 当前命令行入口（参数解析、信号处理、统计展示）
-│   └── hotspot-tray/              # 预留：Windows 系统托盘入口
+│   └── hotspot-cli/               # 命令行入口（参数解析、信号处理、统计展示）
 └── internal/
     ├── config/                    # 参数校验、CIDR 边界推导、动态 Filter 生成、权限检查
     ├── dns/                       # RFC 1035 DNS 编解码、Fake-IP LRU 持久化池、双模式处理器
@@ -174,4 +173,3 @@ go test -v ./...
 - [x] **Phase 1**：纯 Go 零 CGO WinDivert 2.2 绑定 + gVisor Netstack TCP 透明代理 + CLI 入口
 - [x] **Phase 2（DNS & `socks5h`）**：热点网关 + 转发层双路径 UDP 53 劫持、内置 Fake-IP 持久化池、`ATYP=0x03` 域名透传、过期 Fake-IP SNI/Host 兜底嗅探
 - [ ] **Phase 2.5（可选）**：非 53/443 的通用 UDP 流量走 SOCKS5 `UDP ASSOCIATE`（`--udp-mode socks5`）
-- [ ] **Phase 3**：`cmd/hotspot-tray` Windows 系统托盘界面、本地配置持久化与开机自启

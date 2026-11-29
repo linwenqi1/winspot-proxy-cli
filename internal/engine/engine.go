@@ -47,7 +47,7 @@ const (
 	StateStopping State = "stopping"
 )
 
-// StatsSnapshot is a point-in-time snapshot of engine metrics for CLI or Tray UI display.
+// StatsSnapshot is a point-in-time snapshot of engine metrics.
 type StatsSnapshot struct {
 	State          State
 	StartedAt      time.Time
@@ -81,8 +81,7 @@ type ifaceEntry struct {
 
 // Engine orchestrates WinDivert capture/injection, DNS hijacking (Fake-IP / Upstream),
 // and the gVisor user-space TCP/IP stack.
-// It has zero CLI or GUI dependencies so cmd/hotspot-cli and future cmd/hotspot-tray
-// can share the exact same core.
+// It has zero CLI or UI dependencies so callers can embed or reuse the core directly.
 type Engine struct {
 	cfg    config.Config
 	logger *slog.Logger
