@@ -1,0 +1,16 @@
+# Build artifacts
+*.exe
+*.test
+*.out
+
+# Runtime state & logs
+fakeip-cache.json
+fakeip-cache.json.tmp
+*.log
+*.csv
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
