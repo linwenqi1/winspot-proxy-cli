@@ -27,7 +27,7 @@
 
 ## 工作原理
 
-整体分为 **DNS 劫持（给手机分配 Fake-IP）** 与 **TCP 透明转发（还原域名走 `socks5h`）** 两条闭环，两者共用本地的 Fake-IP 映射表：
+整体分为 **DNS 劫持（给手机分配 Fake-IP）**、**TCP 透明转发（还原域名走 `socks5h`）**，以及开启 `--strict-hotspot` 时额外启用的 **PRE-NAT 严格来源配对旁路**：
 
 ```mermaid
 flowchart TD
@@ -38,9 +38,15 @@ flowchart TD
         FakeDNS["内置 Fake-IP DNS\nA 记录分配 198.19.x.x (TTL=1s)\nAAAA/HTTPS 返回空 NOERROR"]
     end
 
+    subgraph Strict["3. 严格隔离旁路 (--strict-hotspot 可选)"]
+        HD["Handle D: Layer.NETWORK_FORWARD (SNIFF, +100)\n只读旁路 PRE-NAT 的 TCP SYN 与 UDP 53/443"]
+        Tracker["flowTracker 配对表\n按源 IP 标记 Hotspot / Passthrough"]
+    end
+
     subgraph TCP["2. TCP 透明代理闭环 (POST-NAT)"]
         ICS["Windows 热点 ICS NAT\nSrc 改写为宿主机出网 IP (POST-NAT)"]
-        HA["Handle A: Layer.NETWORK_FORWARD\n只截获宿主机出网 IP 的转发流量"]
+        HA["Handle A: Layer.NETWORK_FORWARD\n截获宿主机出网 IP 的转发流量"]
+        Pass["原样放行 (capHandle.Send)\n非热点内核转发流量直出物理网卡"]
         Drop["丢弃 IPv6 与 UDP 443 (QUIC)\n迫使 App 回落 IPv4 TCP"]
         Stack["gVisor Netstack (用户态 TCP/IP 栈)\n本地完成三次握手、拥塞控制与重组"]
         Socks["SOCKS5 / SOCKS5h 客户端\nFake-IP 反查域名 (ATYP=0x03)\n过期 Fake-IP 经 TLS SNI/Host 兜底"]
@@ -54,10 +60,14 @@ flowchart TD
     HB -->|"网关 DNS 直达热点网卡"| Phone
 
     Phone -->|"TCP / 外部 UDP 53 / QUIC"| ICS
+    Phone -.->|"PRE-NAT 只读拷贝"| HD
+    HD -.-> Tracker
     ICS -->|"POST-NAT 流量"| HA
-    HA -->|"IPv6 / UDP 443"| Drop
-    HA -->|"外部硬编码 UDP 53"| FakeDNS
-    HA -->|"IPv4 TCP"| Stack
+    HA -.->|"查配对/流表"| Tracker
+    HA -.->|"非热点 (Passthrough)"| Pass
+    HA -->|"热点 IPv6 / UDP 443"| Drop
+    HA -->|"热点外部 UDP 53"| FakeDNS
+    HA -->|"热点 IPv4 TCP"| Stack
     Stack --> Socks
     Socks -->|"socks5h 域名 / 纯 IP"| LocalProxy
     LocalProxy -->|"响应数据"| Stack
@@ -71,7 +81,7 @@ flowchart TD
 1. **域名查询被劫持**：手机向热点网关 `192.168.137.1:53`（或硬编码的 `8.8.8.8:53`）发起 UDP 53 查询，被 **Handle C**（或 **Handle A**）截获。
 2. **微秒级返回 Fake-IP**：内置 Fake-IP 池为 `www.google.com` 分配虚拟地址 `198.19.0.10`（同时记录映射并持久化到 `fakeip-cache.json`），立即构造 DNS 响应注回手机；对 `AAAA` / `HTTPS(65)` 返回空响应，让手机直接走 IPv4 TCP。
 3. **Windows ICS NAT 改写**：手机向 `198.19.0.10:443` 发起 TCP `SYN`，Windows 移动热点 ICS NAT 自动将源地址从 `192.168.137.x` 改写为宿主机出网 IP（POST-NAT），准备经物理网卡发出。
-4. **转发层拦截入栈**：**Handle A** 在 `Layer.NETWORK_FORWARD` 截住这个 POST-NAT 包（丢弃不发往外网），重算校验和后送入 **gVisor Netstack**，协议栈在本地 1ms 内与手机完成三次握手。
+4. **转发层拦截与来源判定**：**Handle A** 在 `Layer.NETWORK_FORWARD` 截住这个 POST-NAT 包；若开启了 `--strict-hotspot`，会先经 `flowTracker`（由 **Handle D** 只读旁路 PRE-NAT 维护，Fake-IP 目的段 0ns 直接命中）核验来源属于热点客户端段，非热点转发包经 `capHandle.Send` 原样放行。确认属于热点后，重算校验和送入 **gVisor Netstack**，协议栈在本地 1ms 内与手机完成三次握手。
 5. **还原域名走 `socks5h`**：Netstack 查 Fake-IP 表得到 `198.19.0.10 -> www.google.com`，直接向本机代理（如 `127.0.0.1:7897`）发送 `SOCKS5 CONNECT [ATYP=0x03] www.google.com:443`。本机代理拿到真实域名后按自身规则分流并由远端解析，彻底杜绝 DNS 污染。
 6. **回包借 ICS NAT 自动还原**：本机代理返回的数据经 gVisor 封装成裸 IPv4+TCP 包（`Src=198.19.0.10:443 -> Dst=<宿主机IP>:<NAT端口>`），由 **Handle B** 以 `INBOUND` 注入物理网卡，Windows ICS NAT 自动反向查表还原为 `192.168.137.x` 并交付手机。
 
