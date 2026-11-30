@@ -20,6 +20,7 @@
   - 同时兼容 `--dns-mode upstream`（转发本地代理 DNS 端口）与 `--dns-mode off`。
 - **生产级用户态 TCP 协议栈**：基于 gVisor Netstack，启用 `Cubic` 拥塞控制、`RACK` 丢包检测、`SACK` 与接收窗口自动调节；自动丢弃转发层 IPv6 与 UDP 443（QUIC）迫使 App 回落 IPv4 TCP。
 - **优雅退出、立刻恢复直连**：`Ctrl+C` 时优先关闭捕获句柄、向活跃连接冲刷 `TCP RST`、原子保存 Fake-IP 缓存，手机瞬间恢复热点默认直连。
+- **可选 PRE-NAT 严格来源隔离（`--strict-hotspot`，本分支新增）**：通过只读 `Flag.SNIFF` 旁路句柄（Handle D）与 `flowTracker` 配对 PRE/POST 流量，严格只代理 `[ClientStartIP..ClientEndIP]` 范围内的设备，其余内核转发流量（以及启动前已建立的旧直连 TCP）原样放行。
 - **引擎与入口完全解耦**：核心层 `internal/engine` 无任何 CLI/UI 依赖（暴露 `New / Start / Stop / Stats`），便于独立复用与扩展。
 
 ---
@@ -74,13 +75,17 @@ flowchart TD
 5. **还原域名走 `socks5h`**：Netstack 查 Fake-IP 表得到 `198.19.0.10 -> www.google.com`，直接向本机代理（如 `127.0.0.1:7897`）发送 `SOCKS5 CONNECT [ATYP=0x03] www.google.com:443`。本机代理拿到真实域名后按自身规则分流并由远端解析，彻底杜绝 DNS 污染。
 6. **回包借 ICS NAT 自动还原**：本机代理返回的数据经 gVisor 封装成裸 IPv4+TCP 包（`Src=198.19.0.10:443 -> Dst=<宿主机IP>:<NAT端口>`），由 **Handle B** 以 `INBOUND` 注入物理网卡，Windows ICS NAT 自动反向查表还原为 `192.168.137.x` 并交付手机。
 
-### 三个 WinDivert 句柄分工
+### WinDivert 句柄分工
 
-| 句柄 | WinDivert 层级与标志 | 负责流量 | 回包注入方式 |
+| 句柄 | WinDivert 层级与标志 | 负责流量 | 回包 / 放行方式 |
 | --- | --- | --- | --- |
-| **Handle A** | `NETWORK_FORWARD` (`DEFAULT`) | 宿主机出网 IP 的 POST-NAT IPv4 TCP、外部 UDP 53、UDP 443（丢弃）、IPv6（丢弃） | 经 Handle B 以 **`INBOUND`** 注入物理网卡，由 ICS NAT 自动反向还原 |
+| **Handle A** | `NETWORK_FORWARD` (`DEFAULT`, `priority=0`) | 宿主机出网 IP 的 POST-NAT IPv4 TCP、外部 UDP 53、UDP 443（丢弃）、IPv6（默认丢弃；严格+Fake-IP 模式下不全局拦截） | 经 Handle B 以 **`INBOUND`** 注入物理网卡，由 ICS NAT 自动反向还原；开启 `--strict-hotspot` 时，非热点包经 `capHandle.Send` 原样放行 |
 | **Handle B** | `NETWORK` (`SEND_ONLY`) | 仅用于注入 gVisor 生成的 TCP 回包与 DNS 响应包 | 统一重算校验和并串行发送 |
 | **Handle C** | `NETWORK` (`DEFAULT`, `inbound`) | 热点客户端发往热点网关（`192.168.137.1:53`）的本地 UDP 53 查询 | 经 Handle B 以 **`OUTBOUND`** 注入热点网卡直达手机 |
+| **Handle D** *(可选)* | `NETWORK_FORWARD` (`SNIFF`, `priority=+100`) | 仅 `--strict-hotspot` 开启；只读旁路所有非宿主机源 IP 的 PRE-NAT TCP `SYN` 与 UDP 53/443，供 `flowTracker` 判定来源是否属于热点客户端段 | 纯只读拷贝，不拦截也不重注，对转发路径零阻塞 |
+
+> **何时需要开启 `--strict-hotspot`？**
+> 常规桌面环境下，VMware NAT（用户态 `vmnat.exe`）以及大多数 WSL2 模式并不会经过 `Layer.NETWORK_FORWARD`，默认模式已足够精简；当宿主机存在其它走 Windows 内核 IP 转发 / ICS 的子网、需要按源 IP 范围做精细放行（例如只代理热点段内的部分设备），或希望保留程序启动前已建立的旧直连 TCP 不被中断时，再开启 `--strict-hotspot`。
 
 > **为什么没有代理回环、也无需开 TUN？**
 > `Layer.NETWORK_FORWARD` 只经过跨网卡转发的流量，宿主机本机进程（包括 `hotspot-cli` 与 Mihomo）自己发起的外连完全不会进入该层；同时利用 Windows 自带 ICS NAT 处理地址映射，无需创建虚拟 TUN 网卡或修改宿主机路由表。更多底层实测数据见 [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)。
@@ -103,7 +108,7 @@ hotspot-proxy/
 └── internal/
     ├── config/                    # 参数校验、CIDR 边界推导、动态 Filter 生成、权限检查
     ├── dns/                       # RFC 1035 DNS 编解码、Fake-IP LRU 持久化池、双模式处理器
-    ├── engine/                    # 核心代理引擎（WinDivert 句柄调度、接口追踪、统计快照）
+    ├── engine/                    # 核心代理引擎（WinDivert 句柄调度、PRE/POST 流配对 tracker、接口追踪、统计快照）
     ├── netstack/                  # gVisor Netstack、TCP Forwarder、TLS SNI / HTTP Host 嗅探
     ├── socks5/                    # 纯 Go RFC 1928 SOCKS5 / SOCKS5h 客户端
     └── windivert/                 # 纯 Go 零 CGO WinDivert 2.2 LazyDLL 绑定与 80B 结构体对齐
@@ -147,7 +152,7 @@ go test -v ./...
 # 1. 推荐启动方式（默认开启内置 Fake-IP + socks5h，只需指定本机 SOCKS5 端口）
 .\hotspot-cli.exe --socks-ip 127.0.0.1 --socks-port 7897 --stats-interval 10s
 
-# 2. 同时使用 WSL2 / Hyper-V 时，开启严格热点隔离（仅代理热点段，WSL2 流量原样直连放行）
+# 2. 开启 PRE-NAT 严格来源隔离（仅代理指定热点客户端段，其余内核转发流量原样放行）
 .\hotspot-cli.exe --socks-ip 127.0.0.1 --socks-port 7897 --strict-hotspot --stats-interval 10s
 
 # 3. 开启单连接与 DNS 调试日志（便于首次联调与观察域名命中）
@@ -176,7 +181,7 @@ go test -v ./...
 | `--dns-ip` | string | `127.0.0.1` | `upstream` 模式的上游 DNS IP |
 | `--dns-port` | int | `1053` | `upstream` 模式的上游 DNS 端口 |
 | `--enable-dns` | bool | `true` | 兼容开关；显式设为 `false` 等价于 `--dns-mode=off` |
-| `--strict-hotspot` | bool | `false` | 严格热点隔离模式：开启只读 PRE-NAT 旁路配对（Handle D），仅代理热点客户端段，原样放行 WSL2 / Hyper-V 等其它 NAT 转发流量 |
+| `--strict-hotspot` | bool | `false` | 严格热点隔离模式：开启只读 PRE-NAT 旁路配对（Handle D），仅代理 `[ClientStartIP..ClientEndIP]` 范围内的热点客户端，其余内核转发流量原样放行 |
 | `--udp-mode` | string | `drop-quic` | UDP 策略：`drop-quic`（丢弃 UDP 443 迫使回落 TCP） |
 | `--stats-interval` | duration | `30s` | 控制台打印运行统计的时间间隔 |
 | `--debug` | bool | `false` | 开启单连接与 DNS 调试日志 |
@@ -193,6 +198,7 @@ go test -v ./...
    - 打开 `https://www.google.com` / `https://www.youtube.com` 与国内站点：终端 `DNS 劫持`、`池` 与 `TCP 累计(域名=...)` 同步增长，且本机代理软件连接面板直接显示真实域名。
    - 正常负载下协议栈计数 `csum=0`、`inv=0`、`回注(错=0)`。
 3. 按 `Ctrl+C` 停止程序后手机立刻恢复热点直连；再次重启时日志显示 `fakeip_restored=<数量>`，无批量 `RST` 报错。
+4. **（可选）验证 `--strict-hotspot` 放行效果**：假设手机 IP 为 `192.168.137.132`，先用默认 `/24` 启动确认走代理且 `配对` 增长、`超时=0`；再故意用 `--hotspot-cidr 192.168.137.0/26 --dns-mode off --strict-hotspot`（范围 `.2~.62`）将手机划出目标段，刷新 `ip.sb` 应切回宿主机直连 IP，且控制台 `放行非热点` 持续增长。
 
 ### 常见问题
 
