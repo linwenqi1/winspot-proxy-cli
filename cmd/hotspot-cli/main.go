@@ -31,6 +31,7 @@ func main() {
 	flag.StringVar(&cfg.DNSIP, "dns-ip", cfg.DNSIP, "[upstream 模式] 上游代理 DNS IP")
 	flag.IntVar(&cfg.DNSPort, "dns-port", cfg.DNSPort, "[upstream 模式] 上游代理 DNS 端口")
 	flag.BoolVar(&cfg.EnableDNS, "enable-dns", cfg.EnableDNS, "是否启用 DNS 劫持（设为 false 等价于 --dns-mode=off）")
+	flag.BoolVar(&cfg.StrictHotspot, "strict-hotspot", cfg.StrictHotspot, "严格热点隔离模式：开启 PRE-NAT 旁路配对，仅代理热点客户端段，放行 WSL2/Hyper-V 等其它 NAT 流量")
 	flag.StringVar(&cfg.UDPMode, "udp-mode", cfg.UDPMode, "UDP 策略: drop-quic 或 socks5 (后续扩展)")
 	flag.DurationVar(&cfg.StatsInterval, "stats-interval", cfg.StatsInterval, "控制台打印运行统计的间隔")
 	flag.BoolVar(&cfg.Debug, "debug", cfg.Debug, "开启单连接与 DNS 调试日志")
@@ -110,6 +111,14 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	preSniffFilter := ""
+	if cfg.StrictHotspot {
+		preSniffFilter, err = cfg.PreNATSniffFilter()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[错误] 生成 PRE-NAT 旁路过滤规则失败: %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	hostIPSource := "手动指定"
 	if autoHostIP {
@@ -133,9 +142,13 @@ func main() {
 	fmt.Printf(" 宿主机 IP  : %s (%s)\n", hostIP, hostIPSource)
 	fmt.Printf(" SOCKS5 目标: %s\n", cfg.SocksAddr())
 	fmt.Printf(" DNS 策略   : %s\n", dnsSummary)
+	fmt.Printf(" 严格隔离   : %v\n", cfg.StrictHotspot)
 	fmt.Printf(" UDP 策略   : %s\n", cfg.UDPMode)
 	fmt.Printf(" 统计间隔   : %s\n", cfg.StatsInterval)
 	fmt.Printf(" 转发过滤器 : %s\n", fwdFilter)
+	if preSniffFilter != "" {
+		fmt.Printf(" PRE旁路过滤: %s\n", preSniffFilter)
+	}
 	if gwDNSFilter != "" {
 		fmt.Printf(" 网关DNS过滤: %s\n", gwDNSFilter)
 	}
@@ -162,7 +175,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				printStats("运行统计", eng.Stats())
+				printStats("运行统计", eng.Stats(), cfg.StrictHotspot)
 			}
 		}
 	}()
@@ -171,7 +184,7 @@ func main() {
 	stopSignal()
 	<-statsDone
 
-	printStats("最终统计", eng.Stats())
+	printStats("最终统计", eng.Stats(), cfg.StrictHotspot)
 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[错误] 代理引擎异常退出: %v\n", err)
@@ -179,13 +192,17 @@ func main() {
 	}
 }
 
-func printStats(label string, s engine.StatsSnapshot) {
+func printStats(label string, s engine.StatsSnapshot, strict bool) {
 	var uptime time.Duration
 	if !s.StartedAt.IsZero() {
 		uptime = time.Since(s.StartedAt).Truncate(time.Second)
 	}
 	d := s.StackDiag
-	fmt.Printf("[%s] 状态=%s 运行=%s | TCP 活跃=%d 累计=%d(域名=%d) 失败=%d | DNS 劫持=%d(池=%d) | 上行=%s 下行=%s | 收包=%d 回注=%d(错=%d) | 丢弃 QUIC=%d IPv6=%d | 协议栈 csum=%d inv=%d retx=%d to=%d rst=%d q=%d\n",
+	strictInfo := ""
+	if strict {
+		strictInfo = fmt.Sprintf(" | 放行非热点=%d(配对=%d/超时=%d)", s.PassthroughPackets, s.PreMatchHits, s.PreMatchTimeouts)
+	}
+	fmt.Printf("[%s] 状态=%s 运行=%s | TCP 活跃=%d 累计=%d(域名=%d) 失败=%d | DNS 劫持=%d(池=%d) | 上行=%s 下行=%s | 收包=%d 回注=%d(错=%d)%s | 丢弃 QUIC=%d IPv6=%d | 协议栈 csum=%d inv=%d retx=%d to=%d rst=%d q=%d\n",
 		label,
 		s.State,
 		uptime,
@@ -200,6 +217,7 @@ func printStats(label string, s engine.StatsSnapshot) {
 		s.RecvTCPPackets,
 		s.InjectPackets,
 		s.InjectErrors,
+		strictInfo,
 		s.DroppedQUIC,
 		s.DroppedIPv6,
 		d.ChecksumErrors,

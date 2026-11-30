@@ -147,13 +147,16 @@ go test -v ./...
 # 1. 推荐启动方式（默认开启内置 Fake-IP + socks5h，只需指定本机 SOCKS5 端口）
 .\hotspot-cli.exe --socks-ip 127.0.0.1 --socks-port 7897 --stats-interval 10s
 
-# 2. 开启单连接与 DNS 调试日志（便于首次联调与观察域名命中）
+# 2. 同时使用 WSL2 / Hyper-V 时，开启严格热点隔离（仅代理热点段，WSL2 流量原样直连放行）
+.\hotspot-cli.exe --socks-ip 127.0.0.1 --socks-port 7897 --strict-hotspot --stats-interval 10s
+
+# 3. 开启单连接与 DNS 调试日志（便于首次联调与观察域名命中）
 .\hotspot-cli.exe --socks-ip 127.0.0.1 --socks-port 7897 --stats-interval 10s --debug
 
-# 3. 改用本机上游代理 DNS（如 Mihomo 已开启 1053 DNS 监听）
+# 4. 改用本机上游代理 DNS（如 Mihomo 已开启 1053 DNS 监听）
 .\hotspot-cli.exe --socks-port 7897 --dns-mode upstream --dns-ip 127.0.0.1 --dns-port 1053
 
-# 4. 仅透明代理 TCP、关闭 DNS 劫持
+# 5. 仅透明代理 TCP、关闭 DNS 劫持
 .\hotspot-cli.exe --socks-port 7897 --dns-mode off
 ```
 
@@ -173,6 +176,7 @@ go test -v ./...
 | `--dns-ip` | string | `127.0.0.1` | `upstream` 模式的上游 DNS IP |
 | `--dns-port` | int | `1053` | `upstream` 模式的上游 DNS 端口 |
 | `--enable-dns` | bool | `true` | 兼容开关；显式设为 `false` 等价于 `--dns-mode=off` |
+| `--strict-hotspot` | bool | `false` | 严格热点隔离模式：开启只读 PRE-NAT 旁路配对（Handle D），仅代理热点客户端段，原样放行 WSL2 / Hyper-V 等其它 NAT 转发流量 |
 | `--udp-mode` | string | `drop-quic` | UDP 策略：`drop-quic`（丢弃 UDP 443 迫使回落 TCP） |
 | `--stats-interval` | duration | `30s` | 控制台打印运行统计的时间间隔 |
 | `--debug` | bool | `false` | 开启单连接与 DNS 调试日志 |

@@ -35,6 +35,7 @@ type Config struct {
 	DNSIP         string
 	DNSPort       int
 	EnableDNS     bool
+	StrictHotspot bool
 	UDPMode       string
 	StatsInterval time.Duration
 	Debug         bool
@@ -69,6 +70,7 @@ func Default() Config {
 		DNSIP:         "127.0.0.1",
 		DNSPort:       1053,
 		EnableDNS:     true,
+		StrictHotspot: false,
 		UDPMode:       UDPModeDropQUIC,
 		StatsInterval: 30 * time.Second,
 		Debug:         false,
@@ -308,8 +310,40 @@ func (c Config) ForwardFilter() (string, error) {
 		udpClause = "(udp and (udp.DstPort == 443 or udp.DstPort == 53))"
 	}
 
+	ipv4Clause := fmt.Sprintf(
+		"ip and ip.SrcAddr == %s and (ip.DstAddr < %s or ip.DstAddr > %s) and ip.DstAddr < 224.0.0.0 and (tcp or %s)",
+		c.ParsedHostIP.String(),
+		c.NetStartIP.String(),
+		c.NetEndIP.String(),
+		udpClause,
+	)
+
+	// In strict-hotspot + fakeip mode, hotspot IPv6 is already suppressed via AAAA/HTTPS NODATA,
+	// so omit unconditional global IPv6 dropping to avoid interfering with WSL2/Hyper-V IPv6.
+	if c.StrictHotspot && c.DNSMode == DNSModeFakeIP {
+		return ipv4Clause, nil
+	}
+
+	return fmt.Sprintf("(ipv6) or (%s)", ipv4Clause), nil
+}
+
+// PreNATSniffFilter builds the read-only Flag.SNIFF NETWORK_FORWARD filter for Handle D
+// used in --strict-hotspot mode to classify PRE-NAT flows by source IP before ICS NAT rewrites them.
+func (c Config) PreNATSniffFilter() (string, error) {
+	if !c.ParsedHostIP.IsValid() {
+		return "", fmt.Errorf("宿主机出网 IP 尚未解析，无法生成 PRE-NAT 旁路过滤表达式")
+	}
+	if !c.NetStartIP.IsValid() || !c.NetEndIP.IsValid() {
+		return "", fmt.Errorf("热点网段边界尚未计算，请先调用 Validate()")
+	}
+
+	udpClause := "(udp and udp.DstPort == 443)"
+	if c.DNSEnabled() {
+		udpClause = "(udp and (udp.DstPort == 443 or udp.DstPort == 53))"
+	}
+
 	return fmt.Sprintf(
-		"(ipv6) or (ip and ip.SrcAddr == %s and (ip.DstAddr < %s or ip.DstAddr > %s) and ip.DstAddr < 224.0.0.0 and (tcp or %s))",
+		"ip and ip.SrcAddr != %s and (ip.DstAddr < %s or ip.DstAddr > %s) and ip.DstAddr < 224.0.0.0 and ((tcp and tcp.Syn == 1 and tcp.Ack == 0) or %s)",
 		c.ParsedHostIP.String(),
 		c.NetStartIP.String(),
 		c.NetEndIP.String(),

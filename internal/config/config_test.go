@@ -63,6 +63,30 @@ func TestValidateAndForwardFilter(t *testing.T) {
 	if dnsFilter != wantDNSFilter {
 		t.Fatalf("GatewayDNSFilter() =\n  %s\nwant:\n  %s", dnsFilter, wantDNSFilter)
 	}
+
+	// StrictHotspot + fakeip omits global (ipv6) drop and builds PreNATSniffFilter without negation.
+	cfgStrict := cfg
+	cfgStrict.StrictHotspot = true
+	strictFwd, err := cfgStrict.ForwardFilter()
+	if err != nil {
+		t.Fatalf("ForwardFilter(strict) error: %v", err)
+	}
+	wantStrictFwd := "ip and ip.SrcAddr == 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and (tcp or (udp and (udp.DstPort == 443 or udp.DstPort == 53)))"
+	if strictFwd != wantStrictFwd {
+		t.Fatalf("ForwardFilter(strict) =\n  %s\nwant:\n  %s", strictFwd, wantStrictFwd)
+	}
+
+	preFilter, err := cfgStrict.PreNATSniffFilter()
+	if err != nil {
+		t.Fatalf("PreNATSniffFilter() error: %v", err)
+	}
+	wantPreFilter := "ip and ip.SrcAddr != 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and ((tcp and tcp.Syn == 1 and tcp.Ack == 0) or (udp and (udp.DstPort == 443 or udp.DstPort == 53)))"
+	if preFilter != wantPreFilter {
+		t.Fatalf("PreNATSniffFilter() =\n  %s\nwant:\n  %s", preFilter, wantPreFilter)
+	}
+	if strings.Contains(preFilter, "not (") || strings.Contains(preFilter, "not(") {
+		t.Fatalf("PreNATSniffFilter() must not contain compound negation: %s", preFilter)
+	}
 }
 
 func TestValidateCustomCIDR(t *testing.T) {

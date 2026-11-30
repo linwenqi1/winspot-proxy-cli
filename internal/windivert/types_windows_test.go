@@ -61,6 +61,11 @@ func TestHelperCompileFilterAndCalcChecksums(t *testing.T) {
 		t.Fatalf("HelperCompileFilter(Phase 2 forward filter) failed: %v", err)
 	}
 
+	filterPreSniff := "ip and ip.SrcAddr != 10.25.182.18 and (ip.DstAddr < 192.168.137.0 or ip.DstAddr > 192.168.137.255) and ip.DstAddr < 224.0.0.0 and ((tcp and tcp.Syn == 1 and tcp.Ack == 0) or (udp and (udp.DstPort == 443 or udp.DstPort == 53)))"
+	if err := HelperCompileFilter(filterPreSniff, LayerNetworkForward); err != nil {
+		t.Fatalf("HelperCompileFilter(PRE-NAT sniff filter) failed: %v", err)
+	}
+
 	// Verify Phase 2 gateway DNS filter also compiles cleanly.
 	dnsFilter := "inbound and ip and udp and ip.SrcAddr >= 192.168.137.2 and ip.SrcAddr <= 192.168.137.254 and ip.DstAddr == 192.168.137.1 and udp.DstPort == 53"
 	if err := HelperCompileFilter(dnsFilter, LayerNetwork); err != nil {
